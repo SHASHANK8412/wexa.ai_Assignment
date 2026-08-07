@@ -179,3 +179,63 @@ Connection to 8.234.181.95:7687 closed with incomplete handshake response
 **falkordb:**
 - 3_hop traversal: Query timed out
 - mixed_workload concurrency=40: Max pending queries exceeded
+
+##Analysis
+## Analysis
+
+Performance differences across platforms track closely with resource tier and architecture:
+
+**FalkorDB** (self-hosted, Redis-based, 0.5 vCPU/256MB) was dramatically the fastest across
+every successful metric — 1-hop traversal p50 of 1.1ms vs. 200-300ms+ on the Cypher-over-Bolt
+platforms. This reflects FalkorDB's in-memory, single-process architecture and minimal
+protocol overhead compared to JVM-based or HTTP-based competitors. However, it was also the
+least resilient under load: it timed out on 3-hop traversals and exceeded its pending-query
+limit at 40 concurrent clients, suggesting its speed comes with a lower ceiling for sustained
+concurrent/complex workloads at this resource tier.
+
+**Memgraph** (2GB RAM/2 vCPU, cloud) and **Neo4j** (self-hosted, 512MB/128MB heap) both
+completed every workload cleanly, with Memgraph showing the highest sustained throughput at
+concurrency=40 (446.4 q/s) — consistent with its significantly larger resource allocation
+compared to every other platform tested.
+
+**ArangoDB** was the most consistent platform: it completed 100% of workloads without a single
+failure, but also had the highest latencies across nearly every read metric (e.g. 3-hop
+traversal p95 of 920ms). This suggests ArangoDB's AQL query planner and document-store-based
+architecture carry more per-query overhead than the native graph engines, but trade that for
+stability under the same resource constraints.
+
+**CognoDB**, running on the smallest tested tier (0.5 burstable vCPU, 256MB RAM), successfully
+loaded the full 103,000-edge dataset and handled 1-hop and 2-hop traversals with latencies
+comparable to ArangoDB. However, the connection became permanently unstable starting at the
+3-hop traversal workload and never recovered for the remainder of the run. This is consistent
+with the free tier's memory ceiling: multi-hop traversals over a 100k+ edge graph likely
+exceed the working-set size that 256MB can sustain, causing either an OOM condition or a
+connection-limit trip on CognoDB's side. This is the most operationally significant finding
+of this benchmark — CognoDB's free tier is viable for lightweight lookups and shallow
+traversals at this data scale, but not for deeper multi-hop graph analytics.
+
+## Caveats
+
+- **Resource tier parity was not fully achievable across all platforms.** CognoDB (0.5 vCPU,
+  256MB) and FalkorDB (0.5 vCPU, 256MB, self-hosted to match) were tier-matched, but
+  Memgraph Cloud's smallest available tier was 2GB RAM/2 vCPU, and Neo4j (self-hosted) was
+  capped to 512MB with a 128MB JVM heap to fit Docker limits — these deviations are noted here
+  per the assignment's fairness requirements, since true parity was not offered by every
+  platform's free/entry tier.
+- **Region mismatch:** CognoDB ran in us-east4, Memgraph in Hong Kong (Asia Pacific), and
+  Neo4j/FalkorDB ran locally (no network hop) — network latency is not controlled for across
+  platforms and likely contributes to some of the latency differences observed.
+- **CognoDB connection failure:** see Analysis section above. Full raw error log:
+  - 3-hop traversal: connection became defunct (`OSError: No data`)
+  - All subsequent workloads (lookups, aggregation, mixed workload) failed with
+    `Connection ... closed with incomplete handshake response`, indicating the instance
+    did not recover within the run.
+- **FalkorDB failures at scale:** 3-hop traversal timed out, and the mixed workload at
+  concurrency=40 exceeded FalkorDB's max pending query limit — both consistent with its
+  256MB resource cap under sustained load.
+- **Neo4j filtered-lookup warnings:** the SNAP wiki-Vote dataset does not carry meaningful
+  `label` property values (unlike the synthetic test dataset used during development), so
+  Neo4j logged repeated "unknown property key" notifications during filtered lookups. This
+  did not cause failures but is noted for transparency.
+- **Dataset:** Wikipedia administrator vote network (SNAP wiki-Vote), 7,097 nodes / 103,000
+  edges — within the assignment's required 100k-500k relationship range.
