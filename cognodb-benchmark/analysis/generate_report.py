@@ -2,11 +2,6 @@
 Reads results/raw/<platform>.json for every platform and produces:
   - results/RESULTS.md            (all tables from section 5.2 of the assignment)
   - results/charts/*.png          (bar charts per workload category)
-
-Run this after harness/run_all.py --platform all has produced all JSON files.
-
-Usage:
-    python -m analysis.generate_report
 """
 import glob
 import json
@@ -31,104 +26,146 @@ def md_table(headers, rows):
     return "\n".join(lines)
 
 
+def fmt_stat(stat_dict, unit=""):
+    if not stat_dict:
+        return "N/A (failed)"
+    if "error" in stat_dict and stat_dict.get("p50") is None:
+        return "N/A (failed)"
+    p50, p95 = stat_dict.get("p50"), stat_dict.get("p95")
+    if p50 is None or p95 is None:
+        return "N/A (failed)"
+    return f"{p50:.1f}{unit} / {p95:.1f}{unit}"
+
+
+def fmt_rate(value, suffix=""):
+    if value is None:
+        return "N/A (failed)"
+    return f"{value:.1f}{suffix}"
+
+
 def build_report(results: dict) -> str:
     platforms = sorted(results.keys())
     sections = ["# Benchmark Results\n"]
 
-    # --- Ingest throughput ---
     rows = []
     for p in platforms:
-        load = results[p]["load"]
+        load = results[p].get("load", {})
+        if not load:
+            rows.append([p, "N/A", "N/A", "N/A"])
+            continue
         rows.append([
-            p, f"{load['nodes_per_sec']:.0f}", f"{load['edges_per_sec']:.0f}",
-            f"{load['wall_clock_sec']:.1f}s",
+            p,
+            fmt_rate(load.get("nodes_per_sec")),
+            fmt_rate(load.get("edges_per_sec")),
+            f"{load['wall_clock_sec']:.1f}s" if load.get("wall_clock_sec") is not None else "N/A",
         ])
     sections.append("## Data Loading\n")
     sections.append(md_table(["Platform", "Nodes/sec", "Rels/sec", "Total load time"], rows))
 
-    # --- Traversals ---
     sections.append("\n\n## Traversals (p50 / p95 latency, ms)\n")
     rows = []
     for p in platforms:
-        t = results[p]["traversals"]
+        t = results[p].get("traversals", {})
         rows.append([
             p,
-            f"{t['1_hop']['p50']:.1f} / {t['1_hop']['p95']:.1f}",
-            f"{t['2_hop']['p50']:.1f} / {t['2_hop']['p95']:.1f}",
-            f"{t['3_hop']['p50']:.1f} / {t['3_hop']['p95']:.1f}",
+            fmt_stat(t.get("1_hop")),
+            fmt_stat(t.get("2_hop")),
+            fmt_stat(t.get("3_hop")),
         ])
     sections.append(md_table(["Platform", "1-hop", "2-hop", "3-hop"], rows))
 
-    # --- Lookups ---
     sections.append("\n\n## Lookups (p50 / p95 latency, ms)\n")
     rows = []
     for p in platforms:
-        lk = results[p]["lookups"]
-        pl, fl = lk["point_lookup"], lk["filtered_lookup"]
+        lk = results[p].get("lookups", {})
+        if "error" in lk and "point_lookup" not in lk:
+            rows.append([p, "N/A (failed)", "N/A (failed)"])
+            continue
         rows.append([
-            p, f"{pl['p50']:.1f} / {pl['p95']:.1f}", f"{fl['p50']:.1f} / {fl['p95']:.1f}",
+            p,
+            fmt_stat(lk.get("point_lookup")),
+            fmt_stat(lk.get("filtered_lookup")),
         ])
     sections.append(md_table(["Platform", "Point lookup", "Filtered lookup"], rows))
 
-    # --- Aggregation ---
     sections.append("\n\n## Aggregation (p50 / p95 latency, ms)\n")
     rows = []
     for p in platforms:
-        a = results[p]["aggregation"]
-        rows.append([p, f"{a['p50']:.1f} / {a['p95']:.1f}"])
+        a = results[p].get("aggregation", {})
+        rows.append([p, fmt_stat(a)])
     sections.append(md_table(["Platform", "Count by label"], rows))
 
-    # --- Mixed workload ---
     sections.append("\n\n## Mixed Read/Write Throughput\n")
     rows = []
     for p in platforms:
-        for mw in results[p]["mixed_workload"]:
+        for mw in results[p].get("mixed_workload", []):
+            if "error" in mw:
+                rows.append([p, mw.get("concurrency", "?"), "N/A (failed)", "N/A (failed)", "N/A (failed)"])
+                continue
             rows.append([
-                p, mw["concurrency"], f"{mw['queries_per_sec']:.1f}",
-                f"{mw['read_latency']['p50']:.1f} / {mw['read_latency']['p95']:.1f}",
-                f"{mw['write_latency']['p50']:.1f} / {mw['write_latency']['p95']:.1f}",
+                p, mw["concurrency"], fmt_rate(mw.get("queries_per_sec")),
+                fmt_stat(mw.get("read_latency")),
+                fmt_stat(mw.get("write_latency")),
             ])
     sections.append(md_table(
         ["Platform", "Concurrency", "Queries/sec", "Read p50/p95 (ms)", "Write p50/p95 (ms)"], rows
     ))
 
-    # --- Footprint ---
     sections.append("\n\n## Footprint\n")
     rows = []
     for p in platforms:
-        fp = results[p]["footprint"]
+        fp = results[p].get("footprint", {})
         rows.append([p, json.dumps(fp)])
     sections.append(md_table(["Platform", "Footprint data"], rows))
 
+    sections.append("\n\n## Errors Encountered (raw, for methodology/caveats section)\n")
+    for p in platforms:
+        errs = results[p].get("errors", [])
+        if errs:
+            sections.append(f"\n**{p}:**")
+            for e in errs:
+                sections.append(f"- {e}")
+
     return "\n".join(sections)
+
+
+def safe_p95(stat_dict):
+    if not stat_dict or stat_dict.get("p95") is None:
+        return None
+    return stat_dict["p95"]
 
 
 def build_charts(results: dict, out_dir="results/charts"):
     os.makedirs(out_dir, exist_ok=True)
     platforms = sorted(results.keys())
 
-    # traversal p95 comparison
     fig, ax = plt.subplots()
     x = range(len(platforms))
     width = 0.25
     for i, hop in enumerate(["1_hop", "2_hop", "3_hop"]):
-        vals = [results[p]["traversals"][hop]["p95"] for p in platforms]
+        vals = []
+        for p in platforms:
+            v = safe_p95(results[p].get("traversals", {}).get(hop))
+            vals.append(v if v is not None else 0)
         ax.bar([xi + i * width for xi in x], vals, width, label=hop)
     ax.set_xticks([xi + width for xi in x])
     ax.set_xticklabels(platforms, rotation=20)
     ax.set_ylabel("p95 latency (ms)")
-    ax.set_title("Traversal p95 latency by hop depth")
+    ax.set_title("Traversal p95 latency by hop depth (0 = failed/no data)")
     ax.legend()
     fig.tight_layout()
     fig.savefig(f"{out_dir}/traversal_p95.png")
     plt.close(fig)
 
-    # mixed workload throughput vs concurrency
     fig, ax = plt.subplots()
     for p in platforms:
-        concs = [m["concurrency"] for m in results[p]["mixed_workload"]]
-        qps = [m["queries_per_sec"] for m in results[p]["mixed_workload"]]
-        ax.plot(concs, qps, marker="o", label=p)
+        concs, qps = [], []
+        for m in results[p].get("mixed_workload", []):
+            if "error" not in m and m.get("queries_per_sec") is not None:
+                concs.append(m["concurrency"])
+                qps.append(m["queries_per_sec"])
+        if concs:
+            ax.plot(concs, qps, marker="o", label=p)
     ax.set_xlabel("Concurrency (clients)")
     ax.set_ylabel("Queries/sec")
     ax.set_title("Mixed workload throughput vs. concurrency")

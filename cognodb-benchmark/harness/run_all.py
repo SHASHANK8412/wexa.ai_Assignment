@@ -23,6 +23,7 @@ from loaders.arangodb import ArangoDBPlatform
 from loaders.cognodb import CognoDBPlatform
 from loaders.memgraph import MemgraphPlatform
 from loaders.neo4j_aura import Neo4jAuraPlatform
+from loaders.falkordb import FalkorDBPlatform
 from workloads.timed_workloads import (
     run_aggregation_workload,
     run_filtered_lookup_workload,
@@ -36,7 +37,7 @@ PLATFORM_REGISTRY = {
     "neo4j_aura": Neo4jAuraPlatform,
     "memgraph": MemgraphPlatform,
     "arangodb": ArangoDBPlatform,
-    # add Neptune / TigerGraph adapters here following loaders/base.py's interface
+    "falkordb": FalkorDBPlatform,
 }
 
 
@@ -75,41 +76,87 @@ def run_for_platform(platform_key: str, args) -> dict:
             platform.traverse_n_hop(nid, 2)
             platform.point_lookup(nid)
 
+        results["errors"] = []
+
         print("Running traversal workloads...")
         results["traversals"] = {}
         for hops in (1, 2, 3):
-            samples = run_traversal_workload(platform, hops, args.iterations)
-            results["traversals"][f"{hops}_hop"] = {
-                **percentiles(samples),
-                "raw_ms": samples,
-            }
+            try:
+                samples = run_traversal_workload(platform, hops, args.iterations)
+                results["traversals"][f"{hops}_hop"] = {
+                    **percentiles(samples),
+                    "raw_ms": samples,
+                }
+            except Exception as e:
+                print(f"  [FAILED] {hops}-hop traversal: {e}")
+                results["traversals"][f"{hops}_hop"] = {"p50": None, "p95": None, "n": 0, "error": str(e)}
+                results["errors"].append(f"{hops}_hop traversal: {e}")
+                # try to reconnect for subsequent workloads
+                try:
+                    platform.close()
+                    platform.connect()
+                except Exception:
+                    pass
 
         print("Running lookup workloads...")
-        point_samples = run_point_lookup_workload(platform, args.iterations)
-        filtered_samples = run_filtered_lookup_workload(platform, "Person", args.iterations)
-        results["lookups"] = {
-            "point_lookup": {**percentiles(point_samples), "raw_ms": point_samples},
-            "filtered_lookup": {**percentiles(filtered_samples), "raw_ms": filtered_samples},
-        }
+        try:
+            point_samples = run_point_lookup_workload(platform, args.iterations)
+            filtered_samples = run_filtered_lookup_workload(platform, "Person", args.iterations)
+            results["lookups"] = {
+                "point_lookup": {**percentiles(point_samples), "raw_ms": point_samples},
+                "filtered_lookup": {**percentiles(filtered_samples), "raw_ms": filtered_samples},
+            }
+        except Exception as e:
+            print(f"  [FAILED] lookups: {e}")
+            results["lookups"] = {"error": str(e)}
+            results["errors"].append(f"lookups: {e}")
+            try:
+                platform.close()
+                platform.connect()
+            except Exception:
+                pass
 
         print("Running aggregation workload...")
-        agg_samples = run_aggregation_workload(platform, args.iterations)
-        results["aggregation"] = {**percentiles(agg_samples), "raw_ms": agg_samples}
+        try:
+            agg_samples = run_aggregation_workload(platform, args.iterations)
+            results["aggregation"] = {**percentiles(agg_samples), "raw_ms": agg_samples}
+        except Exception as e:
+            print(f"  [FAILED] aggregation: {e}")
+            results["aggregation"] = {"p50": None, "p95": None, "n": 0, "error": str(e)}
+            results["errors"].append(f"aggregation: {e}")
+            try:
+                platform.close()
+                platform.connect()
+            except Exception:
+                pass
 
         print("Running mixed read/write concurrency sweep...")
         results["mixed_workload"] = []
         for concurrency in args.concurrency_levels:
-            mw = run_mixed_workload(platform, concurrency, args.mixed_duration_sec)
-            results["mixed_workload"].append({
-                "concurrency": concurrency,
-                "queries_per_sec": mw["queries_per_sec"],
-                "read_latency": percentiles(mw["read_latencies_ms"]),
-                "write_latency": percentiles(mw["write_latencies_ms"]),
-            })
-            print(f"  concurrency={concurrency}: {mw['queries_per_sec']:.1f} q/s")
+            try:
+                mw = run_mixed_workload(platform, concurrency, args.mixed_duration_sec)
+                results["mixed_workload"].append({
+                    "concurrency": concurrency,
+                    "queries_per_sec": mw["queries_per_sec"],
+                    "read_latency": percentiles(mw["read_latencies_ms"]),
+                    "write_latency": percentiles(mw["write_latencies_ms"]),
+                })
+                print(f"  concurrency={concurrency}: {mw['queries_per_sec']:.1f} q/s")
+            except Exception as e:
+                print(f"  [FAILED] concurrency={concurrency}: {e}")
+                results["mixed_workload"].append({"concurrency": concurrency, "error": str(e)})
+                results["errors"].append(f"mixed_workload concurrency={concurrency}: {e}")
+                try:
+                    platform.close()
+                    platform.connect()
+                except Exception:
+                    pass
 
         print("Recording footprint...")
-        results["footprint"] = platform.footprint()
+        try:
+            results["footprint"] = platform.footprint()
+        except Exception as e:
+            results["footprint"] = {"observable": False, "error": str(e)}
 
     finally:
         platform.close()
